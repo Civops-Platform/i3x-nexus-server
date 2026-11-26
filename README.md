@@ -126,3 +126,7 @@ src/nexus.ts         wiring and the HTTP transport
 ## License
 
 MIT. See [LICENSE](LICENSE). From [CivOps](https://civops.io).
+
+## Related i3X work
+
+The other open-source i3X pieces from the same author, with their CESMII Smart Manufacturing Catalog listings: [https://ryancahalane.com/applications#i3x](https://ryancahalane.com/applications#i3x)
