@@ -13,7 +13,7 @@
 import mqtt, { type MqttClient } from "mqtt";
 import type { Binding, SourceDef } from "../model/config";
 import type { Quality } from "../core/cache";
-import type { Driver, DriverSink } from "./driver";
+import { brokerOptions, type Driver, type DriverSink } from "./driver";
 
 const QUALITIES = new Set(["Good", "Uncertain", "Bad", "GoodNoData"]);
 
@@ -49,7 +49,7 @@ export class MqttDriver implements Driver {
       if (!byTopic.has(topic)) byTopic.set(topic, []);
       byTopic.get(topic)!.push({ attributeId, field: field ?? null });
     }
-    const opts = (this.source.options ?? {}) as Record<string, unknown>;
+    const opts = brokerOptions(this.source.options);
     this.client = mqtt.connect(this.source.endpoint!, { reconnectPeriod: 2000, connectTimeout: 5000, ...opts });
     this.client.on("connect", () => {
       this.connected = true;

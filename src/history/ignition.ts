@@ -119,11 +119,17 @@ export class IgnitionSqlHistorian implements HistorianAdapter {
       `SELECT te.id AS id, lower(te.tagpath) AS tagpath FROM sqlth_te te
          JOIN sqlth_scinfo sc ON sc.id = te.scid JOIN sqlth_drv d ON d.id = sc.drvid
         WHERE d.provider = ? AND lower(te.tagpath) IN (?)`, [this.provider, paths]);
-    if (!te.length) return [];
+    // A path the historian does not hold is a configuration error, not "nothing happened" (NX-4).
+    const known = new Set(te.map((r) => String(r.tagpath)));
+    const missing = paths.filter((x) => !known.has(x));
+    if (missing.length) throw new Error(`no tag ${missing.join(", ")} on provider "${this.provider}"`);
     const pathOf = new Map(te.map((r) => [Number(r.id), String(r.tagpath)]));
     const parts = await this.db.query(
-      `SELECT p.pname AS pname FROM sqlth_partitions p JOIN sqlth_drv d ON d.id = p.drvid
-        WHERE d.provider = ? AND p.end_time >= ? AND p.start_time <= ? ORDER BY p.start_time`, [this.provider, lo, hi]);
+      // Partitions belong to the gateway's driver rows, not always to the provider's own row: a gateway
+      // can register its partitions under a provider-less row of the same name (seen on Ignition 8.3).
+      `SELECT p.pname AS pname FROM sqlth_partitions p
+        WHERE p.drvid IN (SELECT d2.id FROM sqlth_drv d2 WHERE d2.name IN (SELECT d.name FROM sqlth_drv d WHERE d.provider = ?))
+          AND p.end_time >= ? AND p.start_time <= ? ORDER BY p.start_time`, [this.provider, lo, hi]);
     const out: VQT[] = [];
     for (const { pname } of parts) {
       if (!IDENT.test(pname)) throw new Error(`historian ${this.id}: refusing partition name ${pname}`);

@@ -26,7 +26,7 @@ import mqtt, { type MqttClient } from "mqtt";
 import { get as sparkplug } from "sparkplug-payload";
 import type { Binding, SourceDef } from "../model/config";
 import type { Quality } from "../core/cache";
-import type { Driver, DriverSink } from "./driver";
+import { brokerOptions, type Driver, type DriverSink } from "./driver";
 
 const sp = sparkplug("spBv1.0")!;
 
@@ -101,8 +101,7 @@ export class SparkplugDriver implements Driver {
       const key = `${scope}#${metric}`;
       this.bound.set(key, [...(this.bound.get(key) ?? []), attributeId]);
     }
-    const opts = (this.source.options ?? {}) as Record<string, unknown>;
-    const { requestRebirth: _r, ...mqttOpts } = opts;
+    const { requestRebirth: _r, ...mqttOpts } = brokerOptions(this.source.options);
     this.client = mqtt.connect(this.source.endpoint!, { reconnectPeriod: 2000, connectTimeout: 5000, ...mqttOpts });
     this.client.on("connect", () => {
       this.connected = true;

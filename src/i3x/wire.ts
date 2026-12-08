@@ -27,7 +27,8 @@ export const requiresAuth = (path: string) => !UNAUTHENTICATED_PATHS.includes((p
 export interface I3xNamespace {
   uri: string;
   name: string;
-  version: string;
+  /** Absent for a mounted namespace whose server declares none. */
+  version?: string;
 }
 
 export interface I3xTypeDef {
@@ -35,6 +36,9 @@ export interface I3xTypeDef {
   name: string;
   namespaceUri: string;
   attributes: Array<{ name: string; dataType: string; unit?: string; enum?: string[] }>;
+  /** A mounted type's own schema and version, served as the site serves them. */
+  schema?: Record<string, unknown>;
+  version?: string | null;
 }
 
 export interface I3xObject {
@@ -230,6 +234,9 @@ const JSON_TYPE: Record<string, string> = {
 const isScalar = (t: I3xTypeDef) => t.attributes.length === 1 && t.attributes[0].name === "value";
 
 function schemaOf(t: I3xTypeDef): Record<string, unknown> {
+  // A mounted type keeps the site's schema: rebuilding it from attributes loses unions, formats and
+  // required fields, and the site's values are written to its schema, not to our reconstruction.
+  if (t.schema) return t.schema;
   const prop = (a: I3xTypeDef["attributes"][number]) => {
     const s: Record<string, unknown> = { type: [JSON_TYPE[a.dataType] ?? "string", "null"] };
     if (a.enum) s.enum = [...a.enum, null];
@@ -327,7 +334,7 @@ const typeResponse = (m: Model, t: I3xTypeDef) => ({
   displayName: t.name,
   namespaceUri: t.namespaceUri,
   sourceTypeId: t.id,
-  version: m.namespaces.find((n) => n.uri === t.namespaceUri)?.version ?? null,
+  version: t.schema ? t.version ?? null : m.namespaces.find((n) => n.uri === t.namespaceUri)?.version ?? null,
   schema: schemaOf(t),
 });
 
@@ -352,9 +359,24 @@ function fold(t: I3xTypeDef, vqts: VQT[], now: string): { value: Json; quality: 
     return { value: null, quality: vqts.every((v) => v.quality === "Bad") ? "Bad" : "GoodNoData", timestamp };
   }
   const value: Record<string, Json> = {};
-  t.attributes.forEach((a, i) => { value[a.name] = (vqts[i]?.value ?? null) as Json; });
+  t.attributes.forEach((a, i) => {
+    const v = (vqts[i]?.value ?? null) as Json;
+    // A mounted type is served on the site's own schema, where an optional property is left out
+    // rather than sent as null. Null goes on the wire only where that schema allows it.
+    if (v === null && t.schema && !nullable(t.schema, a.name)) return;
+    value[a.name] = v;
+  });
   const degraded = vqts.some((v) => v.quality === "Bad" || v.quality === "Uncertain");
   return { value, quality: degraded ? "Uncertain" : "Good", timestamp };
+}
+
+/** Whether a schema's property admits null (`type` includes "null", or no type constraint at all). */
+function nullable(schema: Record<string, unknown>, prop: string): boolean {
+  const p = (schema.properties as Record<string, Record<string, unknown>> | undefined)?.[prop];
+  if (!p) return false;
+  const ty = p.type;
+  if (ty === undefined) return !p.enum || (p.enum as unknown[]).includes(null);
+  return Array.isArray(ty) ? ty.includes("null") : ty === "null";
 }
 
 const attrIds = (o: I3xObject, t: I3xTypeDef) => t.attributes.map((a) => `${o.id}/${a.name}`);

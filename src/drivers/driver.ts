@@ -34,3 +34,15 @@ export function qualityOfStatus(code: number): Quality {
   if (severity === 1) return "Uncertain";
   return "Bad";
 }
+
+/**
+ * MQTT connection options from `source.options`. A broker password is read from the
+ * environment variable `passwordEnv` names, never from the site file.
+ */
+export function brokerOptions(options: Record<string, unknown> | undefined): Record<string, unknown> {
+  const { passwordEnv, ...rest } = (options ?? {}) as Record<string, unknown>;
+  if (typeof passwordEnv !== "string") return rest;
+  const password = process.env[passwordEnv];
+  if (password === undefined) throw new Error(`MQTT: environment variable ${passwordEnv} is not set`);
+  return { ...rest, password };
+}

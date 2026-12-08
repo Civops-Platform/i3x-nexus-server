@@ -8,6 +8,7 @@
 // and who may write it.
 
 import type { FabricSource, I3xNamespace, I3xObject, I3xTypeDef, VQT } from "./wire";
+import { RELATIONSHIP_TYPES } from "./wire";
 import type { ObjectDef, PriorityClass, SiteConfig, TypeDef } from "../model/config";
 import type { LastValueCache } from "../core/cache";
 import type { RecordStore } from "../core/records";
@@ -88,6 +89,8 @@ export interface NexusDeps {
   viewerUrl?: (o: ObjectDef) => string | null;
   /** Which tiers are on, for /info. */
   tiers?: () => Record<string, string>;
+  /** Whether an upstream's uplink is live, for /info. */
+  upstreamConnected?: (id: string) => boolean;
 }
 
 export class NexusFabric implements FabricSource {
@@ -95,8 +98,15 @@ export class NexusFabric implements FabricSource {
   private typeMap = new Map<string, TypeDef>();
   private defs = new Map<string, ObjectDef>();
   /** Objects mirrored from upstream site nexuses: upstream id → its defs. */
-  private mounts = new Map<string, { types: TypeDef[]; objects: ObjectDef[] }>();
+  private mounts = new Map<string, { types: TypeDef[]; objects: ObjectDef[]; namespaces: I3xNamespace[]; relationshipTypes: Array<[string, string]> }>();
   private mountOf_ = new Map<string, string>();
+  /**
+   * Element and type ids an upstream also serves but another source already owns, per upstream.
+   * Federation can be a diamond (a site re-serves a peer's namespace, and both are mounted): each
+   * id is served once, owned by the local model first, then upstreams in config order.
+   */
+  private shadowed_ = new Map<string, { objects: string[]; types: string[] }>();
+  private baseTypes: TypeDef[] = [];
   private order: ObjectDef[] = [];
   private rel = new Map<string, Record<string, string[]>>();
   private reverse = new Map<string, string>();
@@ -104,7 +114,8 @@ export class NexusFabric implements FabricSource {
   prefetched: VQT[] | null = null;
 
   constructor(private d: NexusDeps) {
-    for (const t of [...BUILTIN_TYPES, ...d.config.types]) this.typeMap.set(t.id, t);
+    this.baseTypes = [...BUILTIN_TYPES, ...d.config.types];
+    for (const t of this.baseTypes) this.typeMap.set(t.id, t);
     for (const [a, b] of d.config.relationshipTypes ?? []) { this.reverse.set(a, b); this.reverse.set(b, a); }
     this.reverse.set("CapturedBy", "Captured");
     this.reverse.set("Captured", "CapturedBy");
@@ -128,7 +139,6 @@ export class NexusFabric implements FabricSource {
     }));
     // Owned writable records lead the listing: CESMII's suite samples ONE object
     // per type for values and writes to the first that holds one (see README).
-    const mounted = [...this.mounts.values()].flatMap((m) => m.objects);
     const external = this.d.external?.objects() ?? [];
     // WriteRequests are records the governor creates; each is related to what it targets,
     // the limit that governs it, the decision that justifies it, and what it compensates.
@@ -142,7 +152,9 @@ export class NexusFabric implements FabricSource {
       if (known(v.compensates)) rel.Compensates = [v.compensates];
       return { id, name: `${v.status ?? "request"}: ${v.target?.elementId ?? ""}`, typeId: "WriteRequest", parentId: REQUESTS_FOLDER, relationships: rel };
     });
-    const all = [...this.d.config.objects, ...BUILTIN_OBJECTS, ...media, ...mounted, ...external, ...requests];
+    const local = [...this.d.config.objects, ...BUILTIN_OBJECTS, ...media, ...external, ...requests];
+    const mounted = this.resolveMounts(new Set(local.map((o) => o.id)));
+    const all = [...local, ...mounted];
     const lead = (o: ObjectDef) => (this.typeMap.get(o.typeId)?.write === "W0" && o.typeId !== "MediaIntake" && o.typeId !== "WriteRequestIntake" ? 0 : 1);
     this.order = [...all].sort((a, b) => lead(a) - lead(b));
     this.defs = new Map(all.map((o) => [o.id, o]));
@@ -177,20 +189,58 @@ export class NexusFabric implements FabricSource {
    * from the cache, fed by the mirror's stream; each attribute is bound to the
    * upstream as its source, so losing the uplink degrades them like any lost source.
    */
-  mount(upstreamId: string, types: TypeDef[], objects: ObjectDef[]) {
-    const prev = this.mounts.get(upstreamId);
-    for (const o of prev?.objects ?? []) this.mountOf_.delete(o.id);
-    for (const t of types) this.typeMap.set(t.id, t);
-    this.mounts.set(upstreamId, { types, objects });
-    for (const o of objects) this.mountOf_.set(o.id, upstreamId);
+  mount(upstreamId: string, types: TypeDef[], objects: ObjectDef[], namespaces: I3xNamespace[] = [], relationshipTypes: Array<[string, string]> = []) {
+    this.mounts.set(upstreamId, { types, objects, namespaces, relationshipTypes });
     this.rebuild();
   }
 
+  /** Mounted upstreams in precedence order: as the config lists them. */
+  private mountOrder() {
+    return [...(this.d.config.upstreams ?? []).map((u) => u.id), ...this.mounts.keys()].filter((id, i, a) => a.indexOf(id) === i && this.mounts.has(id));
+  }
+
+  /** The upstream that owns a mounted element, or null for anything served locally. */
   mountOf(id: string) { return this.mountOf_.get(id) ?? null; }
 
+  /** What each upstream serves that is owned elsewhere (for /info and the mirrors). */
+  shadowed(upstreamId: string) { return this.shadowed_.get(upstreamId) ?? { objects: [], types: [] }; }
+
+  /**
+   * One owner per id. The local model owns its ids; then upstreams in the order the config
+   * lists them, whatever order they happened to connect in, so a reconnect never moves an
+   * element from one site to another. A duplicate is left out and reported, never listed twice.
+   */
+  private resolveMounts(localIds: Set<string>): ObjectDef[] {
+    const order = this.mountOrder();
+    this.typeMap = new Map(this.baseTypes.map((t) => [t.id, t]));
+    this.mountOf_ = new Map();
+    this.shadowed_ = new Map();
+    const out: ObjectDef[] = [];
+    for (const up of order) {
+      const m = this.mounts.get(up)!;
+      const sh = { objects: [] as string[], types: [] as string[] };
+      // A relationship type is registered once; a local registration wins over a mounted one.
+      const known = (id: string) => this.reverse.has(id) || RELATIONSHIP_TYPES.some((r) => r.elementId === id);
+      for (const [a, b] of m.relationshipTypes) if (!known(a)) { this.reverse.set(a, b); if (!known(b)) this.reverse.set(b, a); }
+      for (const t of m.types) {
+        if (this.typeMap.has(t.id)) sh.types.push(t.id);
+        else this.typeMap.set(t.id, t);
+      }
+      for (const o of m.objects) {
+        if (localIds.has(o.id) || this.mountOf_.has(o.id)) { sh.objects.push(o.id); continue; }
+        this.mountOf_.set(o.id, up);
+        out.push(o);
+      }
+      this.shadowed_.set(up, sh);
+    }
+    return out;
+  }
+
   namespaces(): I3xNamespace[] {
-    const ns = [...this.d.config.namespaces];
+    const ns: I3xNamespace[] = [...this.d.config.namespaces];
     if (!ns.some((n) => n.uri === NEXUS_NS.uri)) ns.push(NEXUS_NS);
+    // Every mounted type's namespace is declared here too (CESMII EXP-05), local declarations first.
+    for (const up of this.mountOrder()) for (const n of this.mounts.get(up)!.namespaces) if (!ns.some((x) => x.uri === n.uri)) ns.push(n);
     return ns;
   }
 
@@ -198,6 +248,7 @@ export class NexusFabric implements FabricSource {
     return [...this.typeMap.values()].map((t) => ({
       id: t.id, name: t.name, namespaceUri: t.namespaceUri,
       attributes: t.attributes.map((a) => ({ name: a.name, dataType: a.dataType, unit: a.unit, enum: a.enum })),
+      ...(t.schema ? { schema: t.schema, version: t.version ?? null } : {}),
     }));
   }
 
@@ -252,11 +303,11 @@ export class NexusFabric implements FabricSource {
     const writable = [...this.typeMap.values()].filter((t) => t.write === "W0").map((t) => t.namespaceUri);
     return {
       specVersion: "1.0",
-      serverVersion: "0.1.0",
+      serverVersion: "1.1.0",
       serverName: `i3X Nexus · ${this.d.config.site.name}`,
       capabilities: { query: { history: true }, update: { current: true, history: true }, subscribe: { stream: true } },
       "x-nexus": {
-        profileVersion: "0.4",
+        profileVersion: "0.5",
         level: this.d.level?.() ?? 1,
         site: this.d.config.site.id,
         writeTiers: this.d.tiers?.() ?? { W0: "enabled", W1: "disabled", W2: "disabled" },
@@ -277,7 +328,17 @@ export class NexusFabric implements FabricSource {
         history: {
           owned: "event log window, plus PostgreSQL when configured",
           federated: (this.d.config.historians ?? []).map((h) => `${h.id} (${h.kind}${h.dialect && h.dialect !== "postgres" ? `/${h.dialect}` : ""}, provider ${h.provider})`),
+          mounted: "history of a mounted element is read from the site that owns it",
         },
+        // Additive: each mounted upstream, what it contributes, and what it also serves that is owned elsewhere.
+        upstreams: (this.d.config.upstreams ?? []).map((u) => {
+          const sh = this.shadowed(u.id);
+          return {
+            id: u.id, url: u.url, connected: this.d.upstreamConnected?.(u.id) ?? false,
+            objects: [...this.mountOf_.values()].filter((x) => x === u.id).length,
+            shadowedObjects: sh.objects.length, shadowedTypes: sh.types.length,
+          };
+        }),
         // Additive (Annex B): lets an enterprise mirror replay each type in its class (NX-45).
         priorityByType: Object.fromEntries([...this.typeMap.values()].map((t) => [t.id, t.priority ?? DEFAULT_PRIORITY[t.kind] ?? "P1"])),
         serverSideAggregation: false,

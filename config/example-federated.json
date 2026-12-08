@@ -1,0 +1,12 @@
+{
+  "site": { "id": "example-enterprise", "name": "Example Manufacturing Co. — enterprise view (synthetic)" },
+  "namespaces": [ { "uri": "https://example.com/i3x/enterprise/1.0", "name": "Example enterprise", "version": "1.0" } ],
+  "types": [ { "id": "EnterpriseNote", "name": "Enterprise note", "namespaceUri": "https://example.com/i3x/enterprise/1.0", "kind": "record", "write": "W0", "priority": "P2",
+    "attributes": [ { "name": "status", "dataType": "string", "enum": ["open", "closed"] }, { "name": "text", "dataType": "string" } ] } ],
+  "objects": [ { "id": "note:federation", "name": "Federation note", "typeId": "EnterpriseNote", "parentId": null, "initial": { "status": "open" } } ],
+  "sources": [],
+  "upstreams": [
+    { "id": "riverside-a", "url": "http://127.0.0.1:8471/v1", "tokenEnv": "FED_TOKEN" },
+    { "id": "riverside-b", "url": "http://127.0.0.1:8472/v1", "tokenEnv": "FED_TOKEN" }
+  ]
+}

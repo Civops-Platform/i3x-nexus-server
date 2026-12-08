@@ -63,6 +63,15 @@ test("federated history: two partitions, a retired tag id, quality mapped, order
     const info = (await (await fetch(`${n.base}/info`)).json() as any).result["x-nexus"].history.federated;
     assert.equal(info[0], "plant-historian (ignition-sql, provider default)");
 
+    // A tag path the historian does not hold is an error, not an empty series.
+    tag.bindings!.value.history = { historian: "plant-historian", address: "line2/filler/no_such_tag" };
+    const n2 = await startNexus(cfg);
+    try {
+      const miss = await n2.call("POST", "/objects/history", { elementIds: ["tag:line2-filler-bowl-level"], startTime: "2026-09-01T00:00:00Z", endTime: "2026-10-31T00:00:00Z" });
+      assert.equal(miss.status, 503, JSON.stringify(miss.body));
+      assert.match(miss.body.responseDetail.detail, /no_such_tag/);
+    } finally { await n2.stop(); }
+
     await db.drop();
     const down = await n.call("POST", "/objects/history", { elementIds: ["tag:line2-filler-bowl-level"], startTime: "2026-09-01T00:00:00Z", endTime: "2026-10-31T00:00:00Z" });
     assert.equal(down.status, 503, "a historian that cannot answer fails the request");
