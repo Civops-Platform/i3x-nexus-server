@@ -8,9 +8,9 @@
 //   PgHistory      PostgreSQL, a TimescaleDB hypertable when the extension is
 //                  present. Long retention for owned series.
 //
-// A federated historian (the plant's own) is a third implementation of the same
-// interface and is not built yet; until it is, a tag the nexus does not own has
-// only the short window, and says so in /info rather than pretending otherwise.
+// Series the nexus does not own are read elsewhere by the transport: a plant
+// historian through an adapter (src/history/), a mounted element from the site
+// that owns it (src/mirror/upstream.ts). Neither is copied in here.
 //
 // Reads are async because a real store is. The i3X projection is synchronous, so
 // the transport prefetches the range a request names and hands the projection the

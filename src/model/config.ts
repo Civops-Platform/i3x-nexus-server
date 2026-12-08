@@ -37,6 +37,9 @@ export interface TypeDef {
   attributes: AttributeDef[];
   priority?: PriorityClass;
   write?: WriteTier;
+  /** Mounted types only: the site's own JSON Schema and version, served verbatim. */
+  schema?: Record<string, unknown>;
+  version?: string | null;
 }
 
 export interface Binding {
@@ -80,8 +83,8 @@ export interface ObjectDef {
 
 export interface SourceDef {
   id: string;
-  driver: "simulator" | "opcua" | "mqtt" | "sparkplug" | "mediamtx";
-  /** opc.tcp://… or mqtt://… ; unused by the simulator. */
+  driver: "simulator" | "opcua" | "mqtt" | "sparkplug" | "kafka" | "mediamtx";
+  /** opc.tcp://… , mqtt://… , or Kafka bootstrap servers "host:9092,host2:9092"; unused by the simulator. */
   endpoint?: string;
   options?: Record<string, unknown>;
 }
@@ -95,8 +98,9 @@ export interface SiteConfig {
   objects: ObjectDef[];
   sources: SourceDef[];
   /**
-   * Enterprise tier (profile NX-45, NX-48): site nexuses mirrored into this one.
-   * The token is read from the named environment variable, never from this file.
+   * Enterprise tier (profile NX-45, NX-48): site nexuses, or any i3X 1.0 server, mirrored into
+   * this one. The token is read from the named environment variable, never from this file.
+   * Order is precedence: when two upstreams serve the same element id, the first listed owns it.
    */
   upstreams?: Array<{ id: string; url: string; tokenEnv: string }>;
   /**
@@ -166,6 +170,11 @@ export function validateConfig(cfg: SiteConfig): string[] {
   const hist = new Set((cfg.historians ?? []).map((h) => h.id));
   for (const o of cfg.objects) for (const [a, b] of Object.entries(o.bindings ?? {})) {
     if (b.history && !hist.has(b.history.historian)) out.push(`object ${o.id}: binding ${a} names unknown historian ${b.history.historian}`);
+  }
+  const ups = new Set<string>();
+  for (const u of cfg.upstreams ?? []) {
+    if (ups.has(u.id)) out.push(`upstream ${u.id}: duplicate id`);
+    ups.add(u.id);
   }
   for (const s of cfg.systems ?? []) {
     const t = types.get(s.typeId);

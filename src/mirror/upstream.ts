@@ -76,7 +76,7 @@ export class UpstreamMirror {
       this.connected = false;
       this.downSince = Date.now();
       // Last values stay readable, marked not live.
-      for (const [obj, attrs] of this.attrsOf) for (const a of attrs) this.cache.mark(`${obj}/${a}`, "Uncertain");
+      for (const [obj, attrs] of this.attrsOf) if (this.owns(obj)) for (const a of attrs) this.cache.mark(`${obj}/${a}`, "Uncertain");
     }
     this.scheduleRetry();
   }
@@ -93,10 +93,12 @@ export class UpstreamMirror {
   }
 
   private async loadModel() {
-    const [info, types, objects] = await Promise.all([
+    const [info, types, objects, namespaces, relTypes] = await Promise.all([
       this.call("GET", "/info"),
       this.call("GET", "/objecttypes"),
       this.call("GET", "/objects?includeMetadata=true"),
+      this.call("GET", "/namespaces"),
+      this.call("GET", "/relationshiptypes"),
     ]);
     const byType: Record<string, PriorityClass> = info.result?.["x-nexus"]?.priorityByType ?? {};
     const tdefs: TypeDef[] = [];
@@ -106,7 +108,7 @@ export class UpstreamMirror {
       const attributes = isObj
         ? Object.entries(schema.properties as Record<string, Json>).map(([name, s]) => ({ name, dataType: jsonType(s.type) }))
         : [{ name: "value", dataType: jsonType(schema.type) }];
-      tdefs.push({ id: t.elementId, name: t.displayName, namespaceUri: t.namespaceUri, kind: "mounted", attributes, priority: byType[t.elementId] ?? "P1" });
+      tdefs.push({ id: t.elementId, name: t.displayName, namespaceUri: t.namespaceUri, kind: "mounted", attributes, priority: byType[t.elementId] ?? "P1", ...(t.schema ? { schema: t.schema, version: t.version ?? null } : {}) });
     }
     const tmap = new Map(tdefs.map((t) => [t.id, t]));
     const odefs: ObjectDef[] = [];
@@ -119,37 +121,77 @@ export class UpstreamMirror {
         if (k !== "HasParent" && k !== "HasChildren") rel[k] = v;
       }
       const bindings: Record<string, Binding> = {};
-      for (const a of t.attributes) {
-        bindings[a.name] = { source: this.up.id, address: "" };
-        this.cache.declare(`${o.elementId}/${a.name}`, this.up.id, 0);
-      }
+      for (const a of t.attributes) bindings[a.name] = { source: this.up.id, address: "" };
       odefs.push({ id: o.elementId, name: o.displayName, typeId: t.id, parentId: o.parentId ?? null, bindings, relationships: rel });
       this.attrsOf.set(o.elementId, t.attributes.map((a) => a.name));
       if (t.attributes.length === 1 && t.attributes[0].name === "value") this.scalar.add(o.elementId);
       this.priority.set(o.elementId, t.priority ?? "P1");
     }
     // Media and folder types are mirrored as references and structure; their bytes stay at the site.
-    this.fabric.mount(this.up.id, tdefs, odefs);
+    const ns = ((namespaces.result ?? []) as Json[]).filter((n) => typeof n?.uri === "string")
+      .map((n) => ({ uri: n.uri as string, name: (n.displayName ?? n.name ?? n.uri) as string, ...(typeof n.version === "string" ? { version: n.version } : {}) }));
+    // Relationship types the site's edges use are registered here too (CESMII EXP-19).
+    const rels = ((relTypes.result ?? []) as Json[]).filter((r) => typeof r?.elementId === "string")
+      .map((r) => [r.elementId as string, (typeof r.reverseOf === "string" ? r.reverseOf : r.elementId) as string] as [string, string]);
+    this.fabric.mount(this.up.id, tdefs, odefs, ns, rels);
+    // Declared only once ownership is settled, so a shadowed id keeps its owner's source.
+    for (const id of this.ownedIds()) for (const a of this.attrsOf.get(id)!) this.cache.declare(`${id}/${a}`, this.up.id, 0);
+  }
+
+  /** Elements this upstream serves and owns here; an id another source owns is never written from this one. */
+  private owns(elementId: string) { return this.attrsOf.has(elementId) && this.fabric.mountOf(elementId) === this.up.id; }
+  private ownedIds() { return [...this.attrsOf.keys()].filter((id) => this.owns(id)); }
+
+  /** One i3X value (scalar or composite) as attribute points. */
+  private points(elementId: string, value: unknown, quality: VQT["quality"], timestamp: string): Array<VQT & { raw: unknown }> {
+    return (this.attrsOf.get(elementId) ?? []).map((a) => {
+      const v = this.scalar.has(elementId) ? value : (value && typeof value === "object" ? (value as Record<string, unknown>)[a] : null);
+      return { attributeId: `${elementId}/${a}`, value: (v ?? null) as VQT["value"], quality, timestamp, raw: v };
+    });
   }
 
   private apply(u: { elementId: string; value: unknown; quality: VQT["quality"]; timestamp: string }, toHistory = true) {
-    const attrs = this.attrsOf.get(u.elementId);
-    if (!attrs) return;
+    if (!this.owns(u.elementId)) return;
     const pts: VQT[] = [];
-    for (const a of attrs) {
-      const v = this.scalar.has(u.elementId) ? u.value : (u.value && typeof u.value === "object" ? (u.value as Record<string, unknown>)[a] : null);
-      const id = `${u.elementId}/${a}`;
-      this.cache.set(id, (v ?? null) as VQT["value"], u.quality, u.timestamp);
-      if (toHistory && v !== null && v !== undefined) pts.push({ attributeId: id, value: v as VQT["value"], quality: u.quality, timestamp: u.timestamp });
+    for (const p of this.points(u.elementId, u.value, u.quality, u.timestamp)) {
+      this.cache.set(p.attributeId, p.value, p.quality, p.timestamp);
+      if (toHistory && p.raw !== null && p.raw !== undefined) pts.push({ attributeId: p.attributeId, value: p.value, quality: p.quality, timestamp: p.timestamp });
     }
     if (pts.length) this.history().append(pts);
+  }
+
+  /**
+   * History of mounted elements, read from the site (NX-4, NX-48). The site's history goes back
+   * further than this mirror has been running, so the local store would answer with a series that
+   * looks complete and is not. A site that cannot answer, or refuses an element, fails the read.
+   */
+  async readHistory(elementIds: string[], from: string, to: string, maxPoints: number): Promise<VQT[]> {
+    if (!this.connected) throw new Error("uplink down; the site's history is not reachable");
+    const out: VQT[] = [];
+    for (let i = 0; i < elementIds.length && out.length < maxPoints; i += CHUNK) {
+      const r = await this.call("POST", "/objects/history", { elementIds: elementIds.slice(i, i + CHUNK), startTime: from, endTime: to });
+      for (const row of r.results ?? []) {
+        if (!row.success) throw new Error(`${row.elementId}: ${row.responseDetail?.detail ?? row.responseDetail?.title ?? "history refused by the site"}`);
+        for (const v of row.result?.values ?? []) {
+          // A composite element whose history point is not an object cannot be mapped onto its attributes.
+          // Dropping it would leave a series that reads as "nothing happened"; refuse instead.
+          if (!this.scalar.has(row.elementId) && v.value !== null && v.value !== undefined && typeof v.value !== "object") {
+            throw new Error(`${row.elementId}: the site returned history values that do not match the element's type (a ${typeof v.value} where its type is an object)`);
+          }
+          for (const p of this.points(row.elementId, v.value, v.quality, v.timestamp)) {
+            if (p.raw !== null && p.raw !== undefined) out.push({ attributeId: p.attributeId, value: p.value, quality: p.quality, timestamp: p.timestamp });
+          }
+        }
+      }
+    }
+    return out.slice(0, maxPoints);
   }
 
   private async replay(sinceMs: number) {
     this.replayLog = [];
     const from = new Date(sinceMs - 1_000).toISOString();
     const to = new Date().toISOString();
-    const ids = [...this.attrsOf.keys()];
+    const ids = this.ownedIds();
     const of = (c: PriorityClass) => ids.filter((id) => this.priority.get(id) === c);
     const historyOf = async (els: string[]) => {
       let points = 0;
@@ -182,7 +224,8 @@ export class UpstreamMirror {
 
   private async subscribeAndStream(downSince: number | null) {
     const clientId = `mirror:${this.up.id}`;
-    const ids = [...this.attrsOf.keys()];
+    // Only what this upstream owns here; an id shadowed by another source is not subscribed.
+    const ids = this.ownedIds();
     const sub = (await this.call("POST", "/subscriptions", { clientId, displayName: "enterprise mirror" })).result.subscriptionId;
     for (let i = 0; i < ids.length; i += 5_000) {
       await this.call("POST", "/subscriptions/register", { clientId, subscriptionId: sub, elementIds: ids.slice(i, i + 5_000), maxDepth: 1 });

@@ -46,6 +46,7 @@ import { MqttDriver } from "./drivers/mqtt";
 import { OpcUaDriver } from "./drivers/opcua";
 import { SparkplugDriver } from "./drivers/sparkplug";
 import { UpstreamMirror } from "./mirror/upstream";
+import { KafkaDriver } from "./drivers/kafka";
 import { Governor, WR_PREFIX, approvalSigningString } from "./governance/governor";
 import { AgentControl } from "./agents/control";
 import { handleMcp, type Dispatched } from "./agents/mcp";
@@ -160,6 +161,7 @@ export class Nexus {
       external: { objects: () => this.projection?.objects() ?? [], value: (id) => this.projection?.value(id) ?? null },
       tiers: () => ({ W0: "enabled", W1: this.projection ? "enabled" : "disabled", W2: this.setpoints && !this.w2Suspended() ? "enabled" : this.setpoints ? "suspended" : "disabled" }),
       redundancy: () => this.redundancy(),
+      upstreamConnected: (id) => this.mirrors.get(id)?.connected ?? false,
       level: () => (this.setpoints ? 4 : this.projection ? 3 : this.o.cluster ? 2 : 1),
     });
     this.media.onIndexChange = () => this.fabric.rebuild();
@@ -585,17 +587,25 @@ export class Nexus {
         const attrs = this.fabric.realtimeAttributeIds(ids);
         let pts: VQT[] = [];
         try {
-          // Federated attributes come from the plant historian; the rest from the nexus's own store.
-          const own = attrs.filter((x) => !this.federated.has(x));
+          // Federated attributes come from the plant historian, mounted elements from the site that
+          // owns them (its history predates the mirror); the rest from the nexus's own store.
+          const objectOf = (attributeId: string) => attributeId.slice(0, attributeId.lastIndexOf("/"));
+          const own = attrs.filter((x) => !this.federated.has(x) && !this.fabric.mountOf(objectOf(x)));
           const byHistorian = new Map<string, Array<{ attributeId: string; address: string }>>();
+          const byUpstream = new Map<string, Set<string>>();
           for (const x of attrs) {
             const f = this.federated.get(x);
-            if (f) byHistorian.set(f.historian, [...(byHistorian.get(f.historian) ?? []), { attributeId: x, address: f.address }]);
+            if (f) { byHistorian.set(f.historian, [...(byHistorian.get(f.historian) ?? []), { attributeId: x, address: f.address }]); continue; }
+            const up = this.fabric.mountOf(objectOf(x));
+            if (up) byUpstream.set(up, (byUpstream.get(up) ?? new Set()).add(objectOf(x)));
           }
           const parts = await Promise.all([
             own.length ? this.history.read(own, from, to, HISTORY_MAX_POINTS) : Promise.resolve([]),
             ...[...byHistorian].map(([h, m]) => this.historians.get(h)!.read(m, from, to, HISTORY_MAX_POINTS).catch((e) => {
               throw new Error(`historian ${h}: ${(e as Error).message}`);
+            })),
+            ...[...byUpstream].map(([u, els]) => this.mirrors.get(u)!.readHistory([...els], from, to, HISTORY_MAX_POINTS).catch((e) => {
+              throw new Error(`upstream ${u}: ${(e as Error).message}`);
             })),
           ]);
           pts = parts.flat();
@@ -872,6 +882,7 @@ function makeDriver(s: SourceDef): Driver {
     case "mqtt": return new MqttDriver(s);
     case "opcua": return new OpcUaDriver(s);
     case "sparkplug": return new SparkplugDriver(s);
+    case "kafka": return new KafkaDriver(s);
     case "mediamtx": return new MediaMtxDriver(s, () => gatewayRef);
   }
 }

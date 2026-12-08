@@ -1,6 +1,6 @@
 {
   "name": "@civops/i3x-nexus-server",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "i3X Nexus Profile server: one CESMII i3X 1.0 endpoint per site for realtime, history, records and media, with governed writes and a redundant pair",
   "license": "MIT",
   "author": "CivOps (https://civops.io)",
@@ -18,7 +18,9 @@
     "historian",
     "governance",
     "redundancy",
-    "smart-manufacturing"
+    "smart-manufacturing",
+    "kafka",
+    "federation"
   ],
   "scripts": {
     "start": "tsx src/main.ts",
@@ -28,6 +30,8 @@
     "test:gateway": "bash scripts/gateway-e2e-docker.sh"
   },
   "dependencies": {
+    "avsc": "^5.7.9",
+    "kafkajs": "^2.2.4",
     "mqtt": "^5.16.1",
     "mssql": "^12.7.13",
     "mysql2": "^3.24.6",

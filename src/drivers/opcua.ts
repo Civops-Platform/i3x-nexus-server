@@ -9,12 +9,34 @@
 // wired here on purpose.
 
 import {
-  AttributeIds, DataType, StatusCodes, Variant, ClientMonitoredItem, MessageSecurityMode, OPCUAClient, SecurityPolicy, TimestampsToReturn,
+  AttributeIds, DataType, StatusCodes, Variant, ClientMonitoredItem, MessageSecurityMode, OPCUAClient, SecurityPolicy, TimestampsToReturn, UserTokenType,
   type ClientSession, type ClientSubscription, type DataValue,
 } from "node-opcua-client";
 import type { Binding, SourceDef } from "../model/config";
 import type { Driver, DriverSink } from "./driver";
 import { qualityOfStatus } from "./driver";
+
+/**
+ * `source.options` for OPC UA. Secrets never sit in the site file: the password is read from
+ * the environment variable `passwordEnv` names. No username means an anonymous session.
+ */
+export interface OpcUaOptions {
+  securityMode?: string;
+  securityPolicy?: string;
+  publishingIntervalMs?: number;
+  certificateFile?: string;
+  privateKeyFile?: string;
+  applicationUri?: string;
+  username?: string;
+  passwordEnv?: string;
+}
+
+export function userIdentity(o: OpcUaOptions) {
+  if (!o.username) return undefined;
+  const password = o.passwordEnv ? process.env[o.passwordEnv] : undefined;
+  if (password === undefined) throw new Error(`OPC UA user ${o.username}: environment variable ${o.passwordEnv ?? "(passwordEnv not set)"} is not set`);
+  return { type: UserTokenType.UserName as const, userName: o.username, password };
+}
 
 export class OpcUaDriver implements Driver {
   private client: OPCUAClient | null = null;
@@ -36,9 +58,13 @@ export class OpcUaDriver implements Driver {
   }
 
   private async run(points: Array<{ attributeId: string; binding: Binding }>, sink: DriverSink) {
-    const o = (this.source.options ?? {}) as { securityMode?: string; securityPolicy?: string; publishingIntervalMs?: number };
+    const o = (this.source.options ?? {}) as OpcUaOptions;
     this.client = OPCUAClient.create({
       applicationName: "i3x-nexus",
+      // A gateway that requires Sign/SignAndEncrypt trusts a specific client certificate; the
+      // application URI must match the URI in that certificate's subjectAltName.
+      ...(o.certificateFile ? { certificateFile: o.certificateFile, privateKeyFile: o.privateKeyFile } : {}),
+      ...(o.applicationUri ? { applicationUri: o.applicationUri } : {}),
       endpointMustExist: false,
       keepSessionAlive: true,
       connectionStrategy: { initialDelay: 1000, maxDelay: 10_000, maxRetry: Number.MAX_SAFE_INTEGER },
@@ -60,7 +86,7 @@ export class OpcUaDriver implements Driver {
 
     try {
       await this.client.connect(this.source.endpoint!);
-      this.session = await this.client.createSession();
+      this.session = await this.client.createSession(userIdentity(o));
     } catch (e) {
       if (!this.client) return; // stopped while connecting
       sink.lost(`cannot connect to ${this.source.endpoint}: ${(e as Error).message}`);
